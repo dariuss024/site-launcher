@@ -5,7 +5,7 @@ You will need a free Github and Vercel account. Make sure to link your Github ac
 
 ## 1. Download
 1. Click **Code → Download ZIP** on this repository.
-2. Extract the ZIP file. It contains one folder with all the project files.
+2. Open the ZIP file. All you will need is the folder named **launch-browser-obfuscated**, feel free to delete the other stuff.
 
 ## 2. Create a GitHub Repository
 1. Create a new repository on [GitHub](https://github.com/).
