@@ -1,0 +1,111 @@
+'use strict';
+// Rewrites HTML and CSS so that every sub-resource and link is routed back
+// through the server at /p/~<encoded-origin>/<path> (see route.js). Regex-based on purpose: zero
+// dependencies, good enough for a lightweight personal browser.
+
+const { siteKey } = require('./cookies');
+const { PREFIX, encodeRoute } = require('./route');
+
+const SKIP = /^(javascript:|data:|mailto:|tel:|blob:|about:|#)/i;
+
+function escapeAttr(s) {
+  return s.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+}
+function decodeAttr(s) {
+  return s.replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
+}
+
+/** Resolve `value` against `base` and return the routed path (or the input unchanged). */
+function toRoute(value, base) {
+  const v = value.trim();
+  if (!v || SKIP.test(v)) return value;
+  try {
+    const abs = new URL(v, base);
+    if (abs.protocol !== 'http:' && abs.protocol !== 'https:') return value;
+    return encodeRoute(abs.href);
+  } catch {
+    return value;
+  }
+}
+
+function rewriteSrcset(value, base) {
+  return value
+    .split(',')
+    .map((part) => {
+      const t = part.trim();
+      if (!t) return t;
+      const [url, ...rest] = t.split(/\s+/);
+      return [toRoute(url, base), ...rest].join(' ');
+    })
+    .join(', ');
+}
+
+function rewriteCss(css, base) {
+  return css
+    .replace(/url\(\s*(["']?)(.*?)\1\s*\)/gi, (m, q, u) => `url(${q}${toRoute(u, base)}${q})`)
+    .replace(/@import\s+(["'])(.*?)\1/gi, (m, q, u) => `@import ${q}${toRoute(u, base)}${q}`);
+}
+
+function rewriteHtml(html, pageUrl) {
+  let base = new URL(pageUrl);
+
+  // Honour <base href>, then remove it so it cannot bypass the server.
+  const baseTag = html.match(/<base\s[^>]*?href\s*=\s*(["'])(.*?)\1[^>]*>/i);
+  if (baseTag) {
+    try {
+      base = new URL(decodeAttr(baseTag[2]), pageUrl);
+    } catch {
+      /* ignore bad base */
+    }
+    html = html.replace(/<base\s[^>]*>/gi, '');
+  }
+
+  // Protect inline <script> bodies from the attribute rewriting below.
+  const scripts = [];
+  html = html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, (m) => {
+    scripts.push(m);
+    return `<!--@@script${scripts.length - 1}@@-->`;
+  });
+
+  // Meta CSP would block our injected shim and routed resources.
+  html = html.replace(/<meta\s[^>]*http-equiv\s*=\s*["']?content-security-policy["']?[^>]*>/gi, '');
+
+  // Integrity hashes break once we rewrite a resource; nonces/crossorigin are moot.
+  html = html.replace(/\s(?:integrity|nonce|crossorigin)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+
+  // Links, images, forms, media...
+  html = html.replace(
+    /(\s)(href|src|action|poster|formaction|data-src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))/gi,
+    (m, sp, attr, dq, sq, uq) => {
+      const raw = decodeAttr(dq ?? sq ?? uq ?? '');
+      return `${sp}${attr}="${escapeAttr(toRoute(raw, base))}"`;
+    },
+  );
+  html = html.replace(/(\s)(srcset|data-srcset)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi, (m, sp, attr, dq, sq) => {
+    return `${sp}${attr}="${escapeAttr(rewriteSrcset(decodeAttr(dq ?? sq), base))}"`;
+  });
+
+  // <meta http-equiv="refresh" content="0; url=...">
+  html = html.replace(/(<meta\s[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*content\s*=\s*")([^"]*)(")/gi, (m, a, content, c) => {
+    return a + content.replace(/(url\s*=\s*)(.+)$/i, (mm, k, u) => k + toRoute(decodeAttr(u), base)) + c;
+  });
+
+  // Keep navigation inside the embedded window.
+  html = html.replace(/\starget\s*=\s*(?:"_blank"|'_blank'|_blank)/gi, ' target="_self"');
+
+  // Inline CSS.
+  html = html.replace(/(<style\b[^>]*>)([\s\S]*?)(<\/style>)/gi, (m, a, css, c) => a + rewriteCss(css, base) + c);
+  html = html.replace(/(\sstyle\s*=\s*")([^"]*)(")/gi, (m, a, css, c) => a + escapeAttr(rewriteCss(decodeAttr(css), base)) + c);
+
+  // Restore scripts.
+  html = html.replace(/<!--@@script(\d+)@@-->/g, (m, i) => scripts[Number(i)]);
+
+  // Inject the runtime shim as early as possible.
+  const shim = `<script src="/_app/shim.js" data-site="${siteKey(base.hostname)}"></script>`;
+  if (/<head[^>]*>/i.test(html)) html = html.replace(/<head[^>]*>/i, (m) => m + shim);
+  else html = shim + html;
+
+  return html;
+}
+
+module.exports = { rewriteHtml, rewriteCss, toRoute, PREFIX };

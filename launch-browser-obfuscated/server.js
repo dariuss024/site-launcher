@@ -1,0 +1,402 @@
+'use strict';
+// Minimal browser-in-a-page server. No dependencies, Node 18+.
+//
+//   /                 the launcher UI (public/index.html)
+//   /_app/*           static assets for the UI and the injected shim
+//   /api/check?url=   quick reachability check used by the UI
+//   /p/~<token>/...   the route (token = encoded origin; /p/<url> also works): fetches the site, rewrites it, strips frame-blocking headers
+
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const zlib = require('node:zlib');
+const crypto = require('node:crypto');
+const { pipeline } = require('node:stream');
+
+const { parseTarget, fetchUpstream, buildUpstreamHeaders } = require('./lib/upstream');
+const { rewriteHtml, rewriteCss } = require('./lib/rewrite');
+const { encodeRoute, decodeRoute, isRoute, originFromRouted, unb64 } = require('./lib/route');
+const { siteKey, toBrowserCookie, cookieHeaderFor, cookiesAllowed } = require('./lib/cookies');
+
+const UI_DIR = path.join(__dirname, 'ui');
+// Set NO_COOKIES=1 to turn the site cookie jar off.
+const JAR_ON = !process.env.NO_COOKIES;
+// Pages anyone may load without signing in. They only contain the Embed launcher,
+// which loads sites straight from the visitor's browser, so nothing is routed.
+// (app.js is just UI code; the guest page never calls the server.)
+const GUEST_PAGE = '/_guest';
+const GUEST_ASSETS = new Set(['/_app/style.css', '/_app/common.js', '/_app/app.js', '/_app/login.js', '/_app/guest.js']);
+// Vercel caps non-streamed responses at 4.5 MB, so stay safely under that there.
+const MAX_REWRITE_BYTES = (process.env.VERCEL ? 3.5 : 10) * 1024 * 1024;
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.svg': 'image/svg+xml',
+};
+
+// Upstream headers that must not reach the browser (they block framing, set
+// state on our origin, or no longer describe the body we send).
+const DROP_HEADERS = new Set([
+  'x-frame-options',
+  'www-authenticate',
+  'content-security-policy',
+  'content-security-policy-report-only',
+  'strict-transport-security',
+  'set-cookie',
+  'set-cookie2',
+  'cross-origin-opener-policy',
+  'cross-origin-embedder-policy',
+  'cross-origin-resource-policy',
+  'permissions-policy',
+  'report-to',
+  'nel',
+  'alt-svc',
+  'connection',
+  'keep-alive',
+  'transfer-encoding',
+  'public-key-pins',
+]);
+
+// Returns a plain (req, res) request handler, usable by http.createServer or by
+// a serverless platform such as Vercel.
+function createHandler({ allowPrivate = false, password = '', user = '' } = {}) {
+  const opts = { allowPrivate };
+
+  function sendError(res, status, title, message) {
+    const body = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${title}</title><style>body{font:16px system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;color:#444;background:#fafafa}
+main{max-width:30rem;padding:2rem}h1{font-size:1.1rem;margin:0 0 .5rem;color:#111}p{margin:0;line-height:1.5}</style>
+<main><h1>${title}</h1><p>${message}</p></main>`;
+    res.writeHead(status, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+    res.end(body);
+  }
+
+  function describeError(err) {
+    switch (err.code) {
+      case 'EINVALID':
+        return [400, 'Invalid address', err.message];
+      case 'EBLOCKED':
+        return [403, 'Address not allowed', 'This address points to a private or internal network, which this browser refuses to open.'];
+      case 'ENOTFOUND':
+      case 'EAI_AGAIN':
+        return [502, 'Site not found', 'The domain could not be resolved. Check the spelling of the address.'];
+      case 'ECONNREFUSED':
+        return [502, 'Connection refused', 'The site did not accept the connection.'];
+      case 'ETIMEDOUT':
+        return [504, 'Timed out', 'The site took too long to respond.'];
+      default:
+        if (/certificate|SSL|TLS|ERR_/i.test(String(err.code) + err.message)) {
+          return [502, 'Secure connection failed', 'The site\'s certificate or TLS setup could not be verified.'];
+        }
+        return [502, 'Could not load this site', 'The request failed. The site may block automated access or may not be supported.'];
+    }
+  }
+
+  // ---- optional password: on-page sign-in form + session cookie ------------
+  // No browser popup. Unauthenticated page loads get a login screen; a correct
+  // login sets an HttpOnly cookie. HTTP Basic is still accepted (curl -u ...).
+  const sha = (v) => crypto.createHash('sha256').update(String(v)).digest();
+  const same = (a, b) => crypto.timingSafeEqual(sha(a), sha(b));
+  // Changing PASSWORD (or USERNAME) invalidates every session.
+  const sessionToken = password
+    ? crypto.createHmac('sha256', password).update('launch-session-v1\0' + user).digest('hex')
+    : '';
+  const COOKIE = 'launch_session';
+
+  function cookieValue(req) {
+    const m = new RegExp('(?:^|;\\s*)' + COOKIE + '=([0-9a-f]+)').exec(req.headers.cookie || '');
+    return m ? m[1] : '';
+  }
+  function authorised(req) {
+    if (!password) return true;
+    const c = cookieValue(req);
+    if (c && same(c, sessionToken)) return true;
+    const header = req.headers.authorization || '';
+    if (!header.startsWith('Basic ')) return false;
+    const supplied = Buffer.from(header.slice(6), 'base64').toString();
+    const i = supplied.indexOf(':');
+    return same(supplied.slice(i + 1), password) && (!user || same(supplied.slice(0, i), user));
+  }
+  const safeNext = (n) => (typeof n === 'string' && /^\/(?!\/|\\)/.test(n) ? n : '/');
+
+  function loginPage(res, { error = false, next = '/' } = {}) {
+    const esc = (t) => String(t).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+    res.writeHead(401, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+    // Only an empty shell: ui/login.js builds the form, so the markup is not readable in "view source".
+    res.end(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light"><title>Sign in</title>
+<script src="/_app/common.js"></script>
+<script src="/_app/login.js" defer data-error="${error ? '1' : '0'}" data-next="${esc(next)}" data-guest="${GUEST_PAGE}"></script></head><body></body></html>`);
+  }
+
+  function handleLogin(req, res) {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > 4096) return req.destroy();
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      const f = new URLSearchParams(Buffer.concat(chunks).toString());
+      const next = safeNext(f.get('next'));
+      const ok = same(f.get('password') || '', password) && (!user || same(f.get('username') || '', user));
+      if (!ok) return setTimeout(() => loginPage(res, { error: true, next }), 600); // slow down guessing
+      const secure = req.headers['x-forwarded-proto'] === 'https' || req.socket.encrypted ? '; Secure' : '';
+      res.writeHead(303, {
+        location: next,
+        'set-cookie': `${COOKIE}=${sessionToken}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000${secure}`,
+        'cache-control': 'no-store',
+      });
+      res.end();
+    });
+  }
+
+  // ---- static files --------------------------------------------------------
+  function serveStatic(res, relPath) {
+    const file = path.normalize(path.join(UI_DIR, relPath));
+    if (!file.startsWith(UI_DIR + path.sep)) return sendError(res, 404, 'Not found', 'No such file.');
+    fs.readFile(file, (err, data) => {
+      if (err) return sendError(res, 404, 'Not found', 'No such file.');
+      res.writeHead(200, {
+        'content-type': MIME[path.extname(file)] || 'application/octet-stream',
+        'cache-control': 'no-cache',
+      });
+      res.end(data);
+    });
+  }
+
+  // ---- /api/check ----------------------------------------------------------
+  async function handleCheck(req, res, requestUrl) {
+    const json = (status, obj) => {
+      res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      res.end(JSON.stringify(obj));
+    };
+    try {
+      let raw = requestUrl.searchParams.get('url') || '';
+      const tok = requestUrl.searchParams.get('t'); // the launcher sends the URL encoded, not readable
+      if (tok) { try { raw = unb64(tok); } catch { raw = ''; } }
+      const target = parseTarget(raw, opts);
+      const up = await fetchUpstream(target, { headers: buildUpstreamHeaders(req.headers), allowPrivate });
+      up.destroy(); // headers are enough
+      json(200, { ok: true, status: up.statusCode, contentType: up.headers['content-type'] || '' });
+    } catch (err) {
+      const [, title, message] = describeError(err);
+      json(200, { ok: false, error: title, message });
+    }
+  }
+
+  // ---- /p/<url> ------------------------------------------------------------
+  async function handleRoute(req, res, rawTarget) {
+    let target;
+    try {
+      target = parseTarget(rawTarget, opts);
+    } catch (err) {
+      const [status, title, message] = describeError(err);
+      return sendError(res, status, title, message);
+    }
+
+    const secure = req.headers['x-forwarded-proto'] === 'https' || req.socket.encrypted ? '; Secure' : '';
+    const jar = JAR_ON && cookiesAllowed(req, target);
+    const key = siteKey(target.hostname);
+
+    let up;
+    try {
+      const method = req.method === 'HEAD' ? 'GET' : req.method;
+      up = await fetchUpstream(target, {
+        headers: buildUpstreamHeaders(req.headers, target, method, jar ? cookieHeaderFor(req.headers.cookie, key) : ''),
+        allowPrivate,
+        method,
+        body: method === 'GET' ? null : req,
+      });
+    } catch (err) {
+      const [status, title, message] = describeError(err);
+      return sendError(res, status, title, message);
+    }
+    res.on('close', () => { if (!res.writableEnded) up.destroy(); });
+
+    const headers = {};
+    for (const [k, v] of Object.entries(up.headers)) if (!DROP_HEADERS.has(k)) headers[k] = v;
+    headers['referrer-policy'] = 'same-origin';
+
+    // The site's cookies go into the browser-side jar under a prefixed name.
+    if (jar) {
+      const jarCookies = [].concat(up.headers['set-cookie'] || [])
+        .map((c) => toBrowserCookie(c, key, !!secure))
+        .filter(Boolean);
+      if (jarCookies.length) headers['set-cookie'] = jarCookies;
+    }
+
+    // Routed content must never be stored by a shared cache (a CDN). Those caches
+    // key on the URL alone, so a cached page could be served to someone who has
+    // not passed the password check. Force "private" and drop CDN-specific headers.
+    for (const h of ['cdn-cache-control', 'vercel-cdn-cache-control', 'cloudflare-cdn-cache-control', 'surrogate-control']) {
+      delete headers[h];
+    }
+    let cc = String(headers['cache-control'] || '')
+      .replace(/\bpublic\b,?\s*/gi, '')
+      .replace(/,?\s*s-maxage=\d+/gi, '')
+      .replace(/^[,\s]+|[,\s]+$/g, '');
+    if (!cc) cc = 'no-cache';
+    headers['cache-control'] = /\bprivate\b/i.test(cc) ? cc : `private, ${cc}`;
+
+    // Redirects: send the browser to the routed form of the new location.
+    if (up.statusCode >= 300 && up.statusCode < 400 && headers.location) {
+      try {
+        headers.location = encodeRoute(new URL(headers.location, target).href);
+      } catch {
+        /* leave as is */
+      }
+      res.writeHead(up.statusCode, headers);
+      up.resume();
+      return res.end();
+    }
+
+    const type = String(up.headers['content-type'] || '').toLowerCase();
+    const isHtml = /text\/html|application\/xhtml\+xml/.test(type);
+    const isCss = /text\/css/.test(type);
+
+    if (!isHtml && !isCss) {
+      // Everything else (images, video, fonts, JS, JSON...) streams through untouched.
+      res.writeHead(up.statusCode, headers);
+      return pipeline(up, res, () => {});
+    }
+
+    // HTML / CSS: buffer, decompress, rewrite.
+    const encoding = String(up.headers['content-encoding'] || '').toLowerCase();
+    let stream = up;
+    if (encoding === 'gzip' || encoding === 'x-gzip') stream = up.pipe(zlib.createGunzip());
+    else if (encoding === 'deflate') stream = up.pipe(zlib.createInflate());
+    else if (encoding === 'br') stream = up.pipe(zlib.createBrotliDecompress());
+
+    const chunks = [];
+    let size = 0;
+    let failed = false;
+    const fail = (err) => {
+      if (failed) return;
+      failed = true;
+      up.destroy();
+      if (res.headersSent) return res.destroy();
+      const [status, title, message] = err ? describeError(err) : [413, 'Page too large', 'This page is too large to display.'];
+      sendError(res, status, title, message);
+    };
+    stream.on('data', (c) => {
+      size += c.length;
+      if (size > MAX_REWRITE_BYTES) return fail(null);
+      chunks.push(c);
+    });
+    stream.on('error', fail);
+    stream.on('end', () => {
+      if (failed) return;
+      const charsetMatch = /charset=([\w-]+)/i.exec(type);
+      const label = (charsetMatch ? charsetMatch[1] : 'utf-8').toLowerCase();
+      let text;
+      try {
+        text = new TextDecoder(label).decode(Buffer.concat(chunks));
+      } catch {
+        text = Buffer.concat(chunks).toString('utf8');
+      }
+      const out = isHtml ? rewriteHtml(text, target.href) : rewriteCss(text, target.href);
+      delete headers['content-encoding'];
+      delete headers['content-length'];
+      delete headers['content-range'];
+      delete headers['accept-ranges'];
+      headers['content-type'] = (isHtml ? 'text/html' : 'text/css') + '; charset=utf-8';
+      const body = Buffer.from(out, 'utf8');
+      headers['content-length'] = body.length;
+      // Remember which site this window is on, for requests that lose their Referer.
+      const ref = req.headers.referer || '';
+      if (isHtml && (!/\/p\/(~|https?:)/.test(ref) || req.headers['sec-fetch-user'] === '?1')) {
+        headers['set-cookie'] = [].concat(headers['set-cookie'] || [],
+          `launch_site=${encodeURIComponent(target.origin)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400${secure}`);
+      }
+      res.writeHead(up.statusCode === 206 ? 200 : up.statusCode, headers);
+      res.end(body);
+    });
+  }
+
+  // ---- router ----------------------------------------------------------------
+  return (req, res) => {
+    if (password && req.method === 'POST' && req.url.split('?')[0] === '/_login') return handleLogin(req, res);
+    // Guest page + its assets: no sign-in needed, and nothing here touches the server.
+    if (req.method === 'GET') {
+      const p = req.url.split('?')[0];
+      if (p === GUEST_PAGE) return serveStatic(res, 'guest.html');
+      if (GUEST_ASSETS.has(p)) return serveStatic(res, p.slice('/_app/'.length));
+    }
+    if (!authorised(req)) {
+      // Page loads get the sign-in screen; scripts/images/API calls just get a plain 401 (no popup).
+      if (req.method === 'GET' && /text\/html/.test(req.headers.accept || '')) {
+        return loginPage(res, { next: safeNext(req.url) });
+      }
+      res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+      return res.end('Sign in required');
+    }
+    if (!['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+      return sendError(res, 405, 'Not supported', 'This request method is not supported.');
+    }
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      // Writes may only come from our own pages, so another website cannot use
+      // your logged-in browser to push requests through this server.
+      const site = req.headers['sec-fetch-site'];
+      if (site && site !== 'same-origin' && site !== 'none') {
+        return sendError(res, 403, 'Blocked', 'Cross-site write requests are not allowed.');
+      }
+    }
+
+    const requestUrl = new URL(req.url, 'http://localhost');
+    const pathname = requestUrl.pathname;
+
+    // Site route. The target is everything after "/p/", query string included.
+    // Only "/p/<scheme>:" counts; a site's own "/p/123" falls through to the Referer fallback.
+    if (isRoute(pathname)) {
+      const rest = decodeRoute(req.url);
+      if (rest) return handleRoute(req, res, rest);
+    }
+
+    if (pathname === '/api/check') return handleCheck(req, res, requestUrl);
+
+    if (pathname.startsWith('/_app/')) return serveStatic(res, pathname.slice('/_app/'.length));
+
+    // A routed page asked for a root-relative URL we could not rewrite
+    // (e.g. a script did img.src = "/logo.png"). Use the Referer to send it
+    // to the right place on the original site.
+    const referer = req.headers.referer || '';
+    const refOrigin = originFromRouted(referer);
+    if (refOrigin) {
+      res.writeHead(307, { location: encodeRoute(refOrigin + req.url), 'cache-control': 'no-store' });
+      return res.end();
+    }
+
+    // No usable Referer (sendBeacon, no-referrer fetches...): use the site this window is on.
+    const last = /(?:^|;\s*)launch_site=([^;]+)/.exec(req.headers.cookie || '');
+    if (last && pathname !== '/') {
+      try {
+        const origin = decodeURIComponent(last[1]);
+        if (/^https?:\/\/[^/]+$/i.test(origin)) {
+          res.writeHead(307, { location: encodeRoute(origin + req.url), 'cache-control': 'no-store' });
+          return res.end();
+        }
+      } catch { /* ignore a bad cookie */ }
+    }
+
+    if (pathname === '/') return serveStatic(res, 'index.html');
+    sendError(res, 404, 'Not found', 'No such page.');
+  };
+}
+
+function createServer(options) {
+  return http.createServer(createHandler(options));
+}
+
+module.exports = { createServer, createHandler };
+
+if (require.main === module) {
+  const port = Number(process.env.PORT) || 3000;
+  const host = process.env.HOST || '0.0.0.0';
+  const { password, user } = require('./lib/config').readConfig();
+  createServer({ password, user }).listen(port, host, () => {
+    console.log(`Launch is running on http://localhost:${port}${password ? ` (password protected${user ? ', username required' : ''})` : ''}`);
+  });
+}
