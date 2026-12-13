@@ -1,4 +1,4 @@
-# Setup Guide
+# Super Simple Setup Guide
 
 Follow these steps to set up your own instance of this project.
 You will need a free Github and Vercel account. Make sure to link your Github account to Vercel.
