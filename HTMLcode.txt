@@ -1,4 +1,5 @@
-<!doctype html> <!-- IMPORTANT: This file intentionally uses .txt format. Copy its contents into OneCompiler; do not rename it to .html. -->
+<!-- IMPORTANT: This file intentionally uses .txt format. Its contents are meant to be copy-pasted; don't rename it to .html. -->
+<!doctype html>
 <html>
 <head>
 <meta charset="utf-8">
@@ -10,7 +11,7 @@
 </head>
 <body>
 <script>
-  var SITE = ''; <!-- Place your URL between the quotes on this line -->
+  var SITE = 'https://exampleURL.com/'; <!-- Place your URL here -->
   var u = atob('ZGFyaXVz'), p = atob('bm5zbmV4NXc=');
 
   function show() {
