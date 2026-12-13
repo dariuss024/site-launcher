@@ -1,4 +1,4 @@
-<!doctype html>
+<!doctype html> <!-- IMPORTANT: This file intentionally uses .txt format. Copy its contents into OneCompiler; do not rename it to .html. -->
 <html>
 <head>
 <meta charset="utf-8">
@@ -10,7 +10,7 @@
 </head>
 <body>
 <script>
-  var SITE = 'Paste your URL between these quotes';
+  var SITE = ''; <!-- Place your URL between the quotes on this line -->
   var u = atob('ZGFyaXVz'), p = atob('bm5zbmV4NXc=');
 
   function show() {
