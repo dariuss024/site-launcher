@@ -13,7 +13,6 @@
 <script>
   var SITE = 'https://exampleURL.com/'; <!-- Place your URL here -->
   var u = atob('ZGFyaXVz'), p = atob('bm5zbmV4NXc=');
-
   function show() {
     var f = document.createElement('iframe');
     f.setAttribute('allow', 'fullscreen; clipboard-read; clipboard-write; autoplay');
@@ -21,7 +20,6 @@
     f.src = SITE + '/?signin';
     document.body.appendChild(f);
   }
-
   fetch(SITE + '/_login', {
     method: 'POST',
     mode: 'no-cors',
