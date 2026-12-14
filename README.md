@@ -4,7 +4,7 @@ Follow these steps to set up your own instance of this project.
 You will need a free Github and Vercel account. Make sure to link your Github account to Vercel.
 
 ## 1. Fork
-1. Click **Fork** on this repository.
+1. **Fork** this repository.
 
 ## 2. Deploy with Vercel
 1. Visit [Vercel](https://vercel.com/) and select **Add New → Project**.
