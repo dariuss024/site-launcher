@@ -101,7 +101,18 @@ function rewriteImportMap(tag, base) {
   });
 }
 
-function rewriteHtml(html, pageUrl, { ws = false } = {}) {
+// For a debug sign-in only: tells the debug page about errors this document hits (script errors, files that fail to
+// load, console.error). It keeps the browser's own sendBeacon, captured before the shim wraps anything, so the
+// report goes straight to the launcher and is not routed to the site.
+const DEBUG_CAPTURE = '<script>(function(){try{var sb=navigator.sendBeacon&&navigator.sendBeacon.bind(navigator),n=0;' +
+  'function send(o){try{if(!sb||n++>60)return;o.page=location.pathname+location.search;sb("/_debug/report",new Blob([JSON.stringify(o)],{type:"text/plain"}))}catch(e){}}' +
+  'addEventListener("error",function(e){var t=e.target;if(t&&t!==window&&t.tagName){send({k:"resource",tag:t.tagName,url:t.currentSrc||t.src||t.href||""})}' +
+  'else send({k:"error",msg:e.message,src:e.filename,line:e.lineno})},true);' +
+  'addEventListener("unhandledrejection",function(e){var r=e.reason;send({k:"rejection",msg:(r&&r.message)||String(r)})});' +
+  'var ce=console.error;console.error=function(){try{send({k:"console",msg:Array.prototype.map.call(arguments,String).join(" ")})}catch(x){}return ce.apply(console,arguments)};' +
+  '}catch(e){}})();</script>';
+
+function rewriteHtml(html, pageUrl, { ws = false, debug = false } = {}) {
   let base = new URL(pageUrl);
   let hadBase = false;
 
@@ -175,8 +186,8 @@ function rewriteHtml(html, pageUrl, { ws = false } = {}) {
   // routed copy of the same folder.
   const blocker = blockerScript(); // runs right after the shim, so it sees each call's original address
   const baseOut = hadBase ? `<base href="${escapeAttr(encodeRoute(base.href))}">` : '';
-  if (/<head[^>]*>/i.test(html)) html = html.replace(/<head[^>]*>/i, (m) => m + baseOut + shim + blocker);
-  else html = baseOut + shim + blocker + html;
+  if (/<head[^>]*>/i.test(html)) html = html.replace(/<head[^>]*>/i, (m) => m + (debug ? DEBUG_CAPTURE : '') + baseOut + shim + blocker);
+  else html = (debug ? DEBUG_CAPTURE : '') + baseOut + shim + blocker + html;
 
   // Game pages gated by an ad-network overlay (hidden "Play game" button, clicked by the ad script) never start
   // on our address, because the ad script only recognises the original domain. If the game is still waiting after

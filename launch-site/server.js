@@ -19,6 +19,8 @@ const { guardedLookup } = require('./lib/guard');
 const { createLockout } = require('./lib/lockout');
 const { rewriteHtml, rewriteCss } = require('./lib/rewrite');
 const { makeMatcher } = require('./lib/blocklist');
+const { createDebugLog, redactQuery } = require('./lib/debuglog');
+const { PAGE_HTML: DEBUG_HTML, PAGE_JS: DEBUG_JS } = require('./lib/debugui');
 
 // CROSS_SITE_COOKIES=1 lets the site work when another page frames it (the standalone .html file).
 // Cookies then use SameSite=None, which needs https, so it only applies on https. Off by default:
@@ -43,7 +45,13 @@ const GUEST_ASSETS = new Set(['/_app/style.css', '/_app/common.js', '/_app/app.j
 const maxMbEnv = process.env.MAX_RESPONSE_MB;
 const DEFAULT_MAX_RESPONSE_BYTES = (maxMbEnv !== undefined && maxMbEnv !== '' && Number.isFinite(Number(maxMbEnv)) ? Number(maxMbEnv) : 75) * 1024 * 1024;
 // WebSockets need a server that stays running; Vercel's functions cannot hold one open.
+// Anything that is not Vercel is a normal long-running server (Render, your own computer...) and can hold them.
 const WS_PROXY = !process.env.VERCEL;
+// Hosts that put their own front door (and so their own address) in front of the app. Behind one, the visitor's
+// address comes from x-forwarded-for. Also set TRUST_PROXY=1 on any other host that does the same.
+const BEHIND_PROXY = !!(process.env.VERCEL || process.env.RENDER || process.env.TRUST_PROXY);
+// A public host: unlike your own computer, anyone can reach it, so it must never run without a password.
+const PUBLIC_HOST = !!(process.env.VERCEL || process.env.RENDER || process.env.FLY_APP_NAME || process.env.RAILWAY_ENVIRONMENT || process.env.K_SERVICE);
 const MAX_REWRITE_BYTES = (process.env.VERCEL ? 3.5 : 10) * 1024 * 1024;
 
 const MIME = {
@@ -134,6 +142,7 @@ function createHandler({ allowPrivate = false, password: passwordInput = '', max
   const blocker = makeMatcher(); // ad / tracking hosts that are answered without contacting them (lib/blocklist.js)
 
   function sendError(res, status, title, message) {
+    res._launchNote = `${title}: ${message}`; // read by the debug log, if this is a debug login
     const body = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="launch-error" content="1">
 <title>${title}</title><style>body{font:16px system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;color:#444;background:#fafafa}
 main{max-width:30rem;padding:2rem}h1{font-size:1.1rem;margin:0 0 .5rem;color:#111}p{margin:0;line-height:1.5}</style>
@@ -145,6 +154,7 @@ main{max-width:30rem;padding:2rem}h1{font-size:1.1rem;margin:0 0 .5rem;color:#11
   // A page gets a readable message (the window offers "Try Embed instead", which costs the server
   // nothing); anything else, such as a video file, just gets a plain 413.
   function tooLarge(req, res) {
+    res._launchNote = 'too large for the server';
     const mb = Math.round(maxResponseBytes / 1048576);
     const page = /text\/html/.test(String(req.headers.accept || '')) || /^(document|iframe)$/.test(String(req.headers['sec-fetch-dest'] || ''));
     if (page) return sendError(res, 413, 'Too large for the server', `This is bigger than ${mb} MB, which the server will not carry, to keep hosting usage down. Try Embed instead: it loads the site straight from your browser.`);
@@ -189,6 +199,24 @@ main{max-width:30rem;padding:2rem}h1{font-size:1.1rem;margin:0 0 .5rem;color:#11
   };
   const COOKIE = 'launch_session';
 
+  // ---- debug sign-in ----------------------------------------------------------
+  // Signing in with "<a working password>-debug" (so 1234-debug when 1234 works) gives the normal session plus a second
+  // cookie that unlocks /_debug for that one login. It grants nothing else: the same access, the same limits, and the
+  // log shows only that login's own requests, with no cookies, bodies, passwords or keys. The cookie is signed with
+  // the password, so removing the password signs the debug login out too. Without any PASSWORD there is no debug login.
+  const DEBUG_COOKIE = 'launch_debug';
+  const DEBUG_SUFFIX = '-debug';
+  const debugLog = createDebugLog();
+  const debugMac = (pw, id) => crypto.createHmac('sha256', pw).update('launch-debug-v1|' + id).digest('hex').slice(0, 32);
+  function debugId(req) { // the id of a valid debug login, or '' (also '' when the normal sign-in is missing)
+    if (!passwords.length) return '';
+    const m = /(?:^|;\s*)launch_debug=([0-9a-f]{16})\.([0-9a-f]{32})(?:;|$)/.exec(req.headers.cookie || '');
+    if (!m) return '';
+    let ok = false;
+    passwords.forEach((pw) => { if (same(m[2], debugMac(pw, m[1]))) ok = true; }); // checks all, no early exit
+    return ok && authorised(req) ? m[1] : '';
+  }
+
   function cookieValue(req) {
     const m = new RegExp('(?:^|;\\s*)' + COOKIE + '=([0-9a-f]+)').exec(req.headers.cookie || '');
     return m ? m[1] : '';
@@ -219,7 +247,7 @@ main{max-width:30rem;padding:2rem}h1{font-size:1.1rem;margin:0 0 .5rem;color:#11
   // address comes from x-forwarded-for; otherwise from the connection itself.
   const lockout = createLockout();
   function visitor(req) {
-    if (process.env.VERCEL || process.env.TRUST_PROXY) {
+    if (BEHIND_PROXY) {
       const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
       if (fwd) return fwd;
     }
@@ -240,18 +268,26 @@ main{max-width:30rem;padding:2rem}h1{font-size:1.1rem;margin:0 0 .5rem;color:#11
       const who = visitor(req);
       const locked = lockout.wait(who);
       if (locked) return loginPage(res, { next, waitMs: locked }); // locked: not even the right password counts
-      const hit = matchPassword(f.get('password') || '');
+      const given = f.get('password') || '';
+      const exact = matchPassword(given);
+      // Both checks always run, so a "-debug" attempt takes the same time as any other.
+      const asDebug = matchPassword(given.endsWith(DEBUG_SUFFIX) ? given.slice(0, -DEBUG_SUFFIX.length) : '');
+      const debugLogin = exact < 0 && asDebug >= 0;
+      const hit = exact >= 0 ? exact : asDebug;
       if (hit < 0) {
         const lockMs = lockout.fail(who);
         return setTimeout(() => loginPage(res, { error: !lockMs, next, waitMs: lockMs }), 600); // slow down guessing
       }
       lockout.clear(who);
       const secure = req.headers['x-forwarded-proto'] === 'https' || req.socket.encrypted ? '; Secure' : '';
-      res.writeHead(303, {
-        location: next,
-        'set-cookie': `${COOKIE}=${sessionTokens[hit]}; Path=/; HttpOnly; ${sameSite(secure)}${secure}`, // no Max-Age: a session cookie, gone when the browser is closed, so the next visit asks for the password again
-        'cache-control': 'no-store',
-      });
+      const cookies = [`${COOKIE}=${sessionTokens[hit]}; Path=/; HttpOnly; ${sameSite(secure)}${secure}`]; // no Max-Age: a session cookie, gone when the browser is closed, so the next visit asks for the password again
+      if (debugLogin) {
+        const id = crypto.randomBytes(8).toString('hex');
+        cookies.push(`${DEBUG_COOKIE}=${id}.${debugMac(passwords[hit], id)}; Path=/; HttpOnly; ${sameSite(secure)}${secure}`);
+      } else {
+        cookies.push(`${DEBUG_COOKIE}=; Path=/; HttpOnly; ${sameSite(secure)}; Max-Age=0${secure}`); // a normal sign-in ends any debug login
+      }
+      res.writeHead(303, { location: next, 'set-cookie': cookies, 'cache-control': 'no-store' });
       res.end();
     });
   }
@@ -262,7 +298,9 @@ main{max-width:30rem;padding:2rem}h1{font-size:1.1rem;margin:0 0 .5rem;color:#11
     const site = req.headers['sec-fetch-site'];
     if (site && site !== 'same-origin' && site !== 'none') return sendError(res, 403, 'Not allowed', 'Cross-site request refused.');
     const secure = req.headers['x-forwarded-proto'] === 'https' || req.socket.encrypted ? '; Secure' : '';
-    const names = new Set([COOKIE, 'launch_site']);
+    const did = debugId(req);
+    if (did) debugLog.clear(did);
+    const names = new Set([COOKIE, DEBUG_COOKIE, 'launch_site']);
     for (const part of String(req.headers.cookie || '').split(';')) {
       const n = part.split('=')[0].trim();
       if (/^lbc_[0-9a-f]{8}_/.test(n)) names.add(n);
@@ -339,15 +377,108 @@ main{max-width:30rem;padding:2rem}h1{font-size:1.1rem;margin:0 0 .5rem;color:#11
     }
   }
 
+  // ---- debug log (only for a debug sign-in) -------------------------------------
+  function watch(req, res, id, target) {
+    const t0 = Date.now();
+    let bytes = 0;
+    const write = res.write, end = res.end;
+    res.write = function (chunk, ...a) { if (chunk && typeof chunk !== 'function') bytes += Buffer.byteLength(chunk); return write.call(this, chunk, ...a); };
+    res.end = function (chunk, ...a) { if (chunk && typeof chunk !== 'function') bytes += Buffer.byteLength(chunk); return end.call(this, chunk, ...a); };
+    res.on('close', () => {
+      const blocked = !!res.getHeader('x-launch-blocked');
+      debugLog.add(id, {
+        t: t0,
+        kind: blocked ? 'blocked' : 'request',
+        method: req.method,
+        host: target.hostname,
+        path: target.pathname + redactQuery(target.search),
+        status: res.statusCode,
+        ms: Date.now() - t0,
+        bytes,
+        type: String(res.getHeader('content-type') || '').split(';')[0],
+        note: res._launchNote || (res.writableFinished ? '' : 'connection closed early'),
+      });
+    });
+  }
+
+  function describeUrl(u, pageHost) { // a routed address from the page -> the real site and path, with query values removed
+    try {
+      const p = new URL(String(u), 'http://x.invalid');
+      if (isRoute(p.pathname)) {
+        const t = new URL(decodeRoute(p.pathname + p.search));
+        return { host: t.hostname, path: t.pathname + redactQuery(t.search) };
+      }
+      // Not routed: the page's own site (a root-relative address the launcher sends on to it).
+      return { host: pageHost || '(launcher)', path: p.pathname };
+    } catch { return { host: '(unknown)', path: '' }; }
+  }
+
+  function handleDebug(req, res, pathname, id) {
+    const plain = { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'x-robots-tag': 'noindex, nofollow' };
+    const site = req.headers['sec-fetch-site'];
+    if (site && site !== 'same-origin' && site !== 'none') return sendError(res, 403, 'Not allowed', 'Cross-site request refused.');
+    if (req.method === 'GET' && pathname === '/_debug') {
+      res.writeHead(200, { ...plain, 'content-type': 'text/html; charset=utf-8', 'x-frame-options': 'DENY',
+        'content-security-policy': "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" });
+      return res.end(DEBUG_HTML);
+    }
+    if (req.method === 'GET' && pathname === '/_debug/app.js') {
+      res.writeHead(200, { ...plain, 'content-type': 'text/javascript; charset=utf-8' });
+      return res.end(DEBUG_JS);
+    }
+    if (req.method === 'GET' && pathname === '/_debug/log') {
+      res.writeHead(200, { ...plain, 'content-type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({
+        now: Date.now(),
+        started: debugLog.started,
+        config: { blockTrackers: process.env.BLOCK_TRACKERS !== '0', blockAds: process.env.BLOCK_ADS === '1', websockets: WS_PROXY, maxResponseMB: Math.round(maxResponseBytes / 1048576) },
+        entries: debugLog.list(id),
+      }));
+    }
+    if (req.method === 'POST' && pathname === '/_debug/clear') {
+      debugLog.clear(id);
+      res.writeHead(204, plain);
+      return res.end();
+    }
+    if (req.method === 'POST' && pathname === '/_debug/report') { // errors seen by the page itself (script errors, files that failed to load)
+      const chunks = [];
+      let size = 0;
+      req.on('data', (c) => { size += c.length; if (size > 4096) return req.destroy(); chunks.push(c); });
+      req.on('end', () => {
+        try {
+          const r = JSON.parse(Buffer.concat(chunks).toString());
+          const page = describeUrl(r.page);
+          let note;
+          if (r.k === 'resource') {
+            const u = describeUrl(r.url, page.host);
+            note = `${String(r.tag || 'file').toLowerCase()} failed to load: ${u.host}${u.path}`;
+          } else {
+            const sd = r.src ? describeUrl(r.src, page.host) : null;
+            const where = sd ? ` (${sd.host}${sd.path}${r.line ? ':' + Number(r.line) : ''})` : '';
+            note = `${['error', 'rejection', 'console'].includes(r.k) ? r.k : 'report'}: ${String(r.msg || '').slice(0, 250)}${where}`;
+          }
+          debugLog.add(id, { kind: 'page', host: page.host, path: page.path, note }, { report: true });
+        } catch { /* ignore a malformed report */ }
+        res.writeHead(204, plain);
+        res.end();
+      });
+      return;
+    }
+    return sendError(res, 404, 'Not found', 'No such page.');
+  }
+
   // ---- /p/<url> ------------------------------------------------------------
   async function handleRoute(req, res, rawTarget) {
+    const dbgId = debugId(req);
     let target;
     try {
       target = parseTarget(rawTarget, opts);
     } catch (err) {
       const [status, title, message] = describeError(err);
+      if (dbgId) debugLog.add(dbgId, { method: req.method, host: '(invalid address)', status, note: `${title}: ${message}` });
       return sendError(res, status, title, message);
     }
+    if (dbgId) watch(req, res, dbgId, target);
 
     // Ad and tracking hosts are answered on the spot: nothing is fetched and nothing is sent back. A script gets an
     // error (as with an ad blocker), anything else an empty answer. Only a window opened directly on such a host
@@ -355,6 +486,7 @@ main{max-width:30rem;padding:2rem}h1{font-size:1.1rem;margin:0 0 .5rem;color:#11
     if (req.headers['sec-fetch-dest'] !== 'document' && blocker.matches(target.hostname, target.pathname)) {
       if (req.method !== 'GET' && req.method !== 'HEAD') req.resume();
       const script = req.headers['sec-fetch-dest'] === 'script';
+      res._launchNote = 'blocked (analytics, tracker or ad list)';
       res.writeHead(script ? 403 : 204, { 'cache-control': 'private, max-age=86400', 'x-launch-blocked': '1' });
       return res.end();
     }
@@ -478,7 +610,8 @@ main{max-width:30rem;padding:2rem}h1{font-size:1.1rem;margin:0 0 .5rem;color:#11
       } catch {
         text = Buffer.concat(chunks).toString('utf8');
       }
-      const out = isHtml ? rewriteHtml(text, target.href, { ws: WS_PROXY }) : rewriteCss(text, target.href);
+      const out = isHtml ? rewriteHtml(text, target.href, { ws: WS_PROXY, debug: !!dbgId }) : rewriteCss(text, target.href);
+      res._launchNote = (isHtml ? 'page' : 'stylesheet') + ' rewritten';
       delete headers['content-encoding'];
       delete headers['content-length'];
       delete headers['content-range'];
@@ -602,6 +735,13 @@ main{max-width:30rem;padding:2rem}h1{font-size:1.1rem;margin:0 0 .5rem;color:#11
     const requestUrl = new URL(req.url, 'http://localhost');
     const pathname = requestUrl.pathname;
 
+    // Debug page and its helpers: only for a debug sign-in. For everyone else this falls through, so it behaves
+    // exactly like any other address that does not exist.
+    if (pathname === '/_debug' || pathname.startsWith('/_debug/')) {
+      const did = debugId(req);
+      if (did) return handleDebug(req, res, pathname, did);
+    }
+
     // Site route. The target is everything after "/p/", query string included.
     // Only "/p/<scheme>:" counts; a site's own "/p/123" falls through to the Referer fallback.
     if (isRoute(pathname)) {
@@ -663,7 +803,17 @@ if (require.main === module) {
   const port = Number(process.env.PORT) || 3000;
   const host = process.env.HOST || '0.0.0.0';
   const { password } = require('./lib/config').readConfig();
-  createServer({ password }).listen(port, host, () => {
-    console.log(`Launch is running on http://localhost:${port}${password ? ' (password protected)' : ''}`);
-  });
+  if (PUBLIC_HOST && !parsePasswords(password).length) {
+    // Same safety as the Vercel entry point: without PASSWORD, refuse to serve anything instead of becoming an open relay.
+    const msg = 'Not configured: set the PASSWORD environment variable in your hosting dashboard (Render: Environment), then redeploy.';
+    console.error('launch: ' + msg);
+    http.createServer((req, res) => {
+      res.writeHead(503, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+      res.end(msg);
+    }).listen(port, host);
+  } else {
+    createServer({ password }).listen(port, host, () => {
+      console.log(`Launch is running on http://localhost:${port}${password ? ' (password protected)' : ''}`);
+    });
+  }
 }
